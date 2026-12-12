@@ -1,0 +1,160 @@
+#ifndef EMP_IO_CHANNEL_H__
+#define EMP_IO_CHANNEL_H__
+#include "emp-tool/utils/block.h"
+#include "emp-tool/utils/prg.h"
+#include "emp-tool/utils/group.h"
+#include <memory>
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+
+namespace emp {
+// Public transport lengths are uint64_t; conversion to host memory sizes is checked.
+inline size_t checked_io_size(uint64_t bytes) {
+    if (bytes > std::numeric_limits<size_t>::max())
+        throw std::length_error("IO length exceeds host address space");
+    return static_cast<size_t>(bytes);
+}
+inline uint64_t checked_io_bytes(uint64_t count, uint64_t width) {
+    if (width && count > std::numeric_limits<uint64_t>::max() / width)
+        throw std::length_error("IO element count overflows byte length");
+    const uint64_t bytes = count * width;
+    checked_io_size(bytes);
+    return bytes;
+}
+
+template<typename T> 
+class IOChannel { public:
+	uint64_t counter = 0;
+	void send_data(const void * data, uint64_t nbyte) {
+		checked_io_size(nbyte);
+		counter +=nbyte;
+		derived().send_data_internal(data, nbyte);
+	}
+
+	void recv_data(void * data, uint64_t nbyte) {
+		checked_io_size(nbyte);
+		derived().recv_data_internal(data, nbyte);
+	}
+
+	void send_block(const block* data, uint64_t nblock) {
+		send_data(data, checked_io_bytes(nblock, sizeof(block)));
+	}
+
+	void recv_block(block* data, uint64_t nblock) {
+		recv_data(data, checked_io_bytes(nblock, sizeof(block)));
+	}
+
+	void send_pt(Point *A, uint64_t num_pts = 1) {
+		for(uint64_t i = 0; i < num_pts; ++i) {
+			uint64_t len = A[i].size();
+			A[i].group->resize_scratch(len);
+			unsigned char * tmp = A[i].group->scratch;
+			// Fixed 8-byte little-endian length; never serialize host size_t.
+			uint8_t encoded_length[8];
+			for (unsigned j=0;j<8;++j) encoded_length[j]=static_cast<uint8_t>(len>>(8*j));
+			send_data(encoded_length, sizeof(encoded_length));
+			A[i].to_bin(tmp, len);
+			send_data(tmp, len);
+		}
+	}
+
+	void recv_pt(Group * g, Point *A, uint64_t num_pts = 1) {
+		uint64_t len = 0;
+		for(uint64_t i = 0; i < num_pts; ++i) {
+			uint8_t encoded_length[8];
+			recv_data(encoded_length, sizeof(encoded_length));
+			len=0;
+			for (unsigned j=0;j<8;++j) len|=uint64_t{encoded_length[j]}<<(8*j);
+			if (len == 0 || len > 2048) throw std::length_error("invalid point wire length");
+			g->resize_scratch(len);
+			unsigned char * tmp = g->scratch;
+			recv_data(tmp, len);
+			A[i].from_bin(g, tmp, len);
+		}
+	}	
+
+	void send_bool(bool * data, uint64_t length) {
+		void * ptr = (void *)data;
+		size_t space = checked_io_size(length);
+		const void * aligned = std::align(alignof(uint64_t), sizeof(uint64_t), ptr, space);
+		if(aligned == nullptr)
+			send_data(data, length);
+		else{
+			uint64_t diff = length - space;
+			send_data(data, diff);
+			send_bool_aligned((const bool*)aligned, length - diff);
+		}
+	}
+
+	void recv_bool(bool * data, uint64_t length) {
+		void * ptr = (void *)data;
+		size_t space = checked_io_size(length);
+		void * aligned = std::align(alignof(uint64_t), sizeof(uint64_t), ptr, space);
+		if(aligned == nullptr)
+			recv_data(data, length);
+		else{
+			uint64_t diff = length - space;
+			recv_data(data, diff);
+			recv_bool_aligned((bool*)aligned, length - diff);
+		}
+	}
+
+
+	void send_bool_aligned(const bool * data, uint64_t length) {
+		const bool * data64 = data;
+		uint64_t i = 0;
+                unsigned long long unpack;
+		for(; i < length/8; ++i) {
+			unsigned long long mask = 0x0101010101010101ULL;
+			unsigned long long tmp = 0;
+                        memcpy(&unpack, data64, sizeof(unpack));
+                        data64 += sizeof(unpack);
+#if defined(__BMI2__)
+			tmp = _pext_u64(unpack, mask);
+#else
+			// https://github.com/Forceflow/libmorton/issues/6
+			for (unsigned long long bb = 1; mask != 0; bb += bb) {
+				if (unpack & mask & -mask) { tmp |= bb; }
+				mask &= (mask - 1);
+			}
+#endif
+			send_data(&tmp, 1);
+		}
+		if (8*i != length)
+			send_data(data + 8*i, length - 8*i);
+	}
+	void recv_bool_aligned(bool * data, uint64_t length) {
+		bool * data64 = data;
+		uint64_t i = 0;
+                unsigned long long unpack;
+		for(; i < length/8; ++i) {
+			unsigned long long mask = 0x0101010101010101ULL;
+			unsigned long long tmp = 0;
+			recv_data(&tmp, 1);
+#if defined(__BMI2__)
+			unpack = _pdep_u64(tmp, mask);
+#else
+			unpack = 0;
+			for (unsigned long long bb = 1; mask != 0; bb += bb) {
+				if (tmp & bb) {unpack |= mask & (-mask); }
+				mask &= (mask - 1);
+			}
+#endif
+                        memcpy(data64, &unpack, sizeof(unpack));
+                        data64 += sizeof(unpack);
+                        
+		}
+		if (8*i != length)
+			recv_data(data + 8*i, length - 8*i);
+	}
+
+
+	private:
+	T& derived() {
+		return *static_cast<T*>(this);
+	}
+};
+}
+#endif
